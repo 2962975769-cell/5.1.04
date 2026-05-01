@@ -8,6 +8,7 @@ from .constants import (
     DurationConstraints, FocusThresholds, NoiseThresholds,
     ShieldLevels, TimingIntervals, AudioConfig, VisualConfig,
     WindowDimensions, ColorPalette, FlowAlgorithmParams,
+    RecommendationThresholds, DataStorage,
     FilePaths, UIConstants, HardwareDefaults, AppConfig,
     DEFAULT_SESSION_DURATIONS
 )
@@ -31,6 +32,7 @@ __all__ = [
     'DurationConstraints', 'FocusThresholds', 'NoiseThresholds',
     'ShieldLevels', 'TimingIntervals', 'AudioConfig', 'VisualConfig',
     'WindowDimensions', 'ColorPalette', 'FlowAlgorithmParams',
+    'RecommendationThresholds', 'DataStorage',
     'FilePaths', 'UIConstants', 'HardwareDefaults', 'AppConfig',
     'DEFAULT_SESSION_DURATIONS',
     'AppError', 'HardwareError', 'CameraError', 'MicrophoneError',

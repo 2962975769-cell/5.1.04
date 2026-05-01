@@ -1,24 +1,23 @@
-import os
-import json
 import logging
 from typing import List, Dict, Any, Optional, Tuple
-from datetime import datetime, timedelta
+from datetime import datetime
 from dataclasses import dataclass, asdict
 
-try:
-    import pandas as pd
-    PANDAS_AVAILABLE = True
-except ImportError:
-    PANDAS_AVAILABLE = False
-    logging.warning("pandas not available, some features may be limited")
-
 from core import (
-    IService, Event, EventType, get_event_bus,
-    DurationConstraints, FocusThresholds, FlowAlgorithmParams,
-    FilePaths, TimingIntervals,
-    handle_errors, safe_context
+    IService, DurationConstraints, FocusThresholds, 
+    FlowAlgorithmParams, RecommendationThresholds,
+    TimingIntervals,
+    handle_errors
 )
 from core.events import FlowMetrics, SessionType
+
+from .flow_repository import (
+    IFlowRepository, FlowRepository, create_flow_repository,
+    SessionData
+)
+from .flow_event_publisher import (
+    IFlowEventPublisher, FlowEventPublisher, create_flow_event_publisher
+)
 
 logger = logging.getLogger(__name__)
 
@@ -70,32 +69,37 @@ class IFlowService(IService):
     
     def get_statistics(self) -> Dict[str, Any]:
         pass
+    
+    def get_current_durations(self) -> Tuple[int, int]:
+        pass
 
 
 class FlowService(IFlowService):
-    def __init__(self, data_dir: Optional[str] = None):
-        self._data_dir = data_dir or os.path.join(
-            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-            FilePaths.DATA_DIR_NAME
-        )
+    def __init__(
+        self,
+        repository: Optional[IFlowRepository] = None,
+        event_publisher: Optional[IFlowEventPublisher] = None,
+        data_dir: Optional[str] = None
+    ):
+        self._repository: IFlowRepository = repository or create_flow_repository(data_dir)
+        self._event_publisher: IFlowEventPublisher = event_publisher or create_flow_event_publisher()
+        
         self._is_initialized = False
         
-        self._current_work_duration = DurationConstraints.DEFAULT_WORK_MINUTES * 60
-        self._current_break_duration = DurationConstraints.DEFAULT_BREAK_MINUTES * 60
+        self._current_work_duration: int = DurationConstraints.DEFAULT_WORK_MINUTES * 60
+        self._current_break_duration: int = DurationConstraints.DEFAULT_BREAK_MINUTES * 60
         
-        self._min_work = DurationConstraints.MIN_WORK_MINUTES * 60
-        self._max_work = DurationConstraints.MAX_WORK_MINUTES * 60
-        self._min_break = DurationConstraints.MIN_BREAK_MINUTES * 60
-        self._max_break = DurationConstraints.MAX_BREAK_MINUTES * 60
+        self._min_work: int = DurationConstraints.MIN_WORK_MINUTES * 60
+        self._max_work: int = DurationConstraints.MAX_WORK_MINUTES * 60
+        self._min_break: int = DurationConstraints.MIN_BREAK_MINUTES * 60
+        self._max_break: int = DurationConstraints.MAX_BREAK_MINUTES * 60
         
         self._focus_history: List[FocusHistoryEntry] = []
         self._session_history: List[SessionHistoryEntry] = []
         
-        self._flow_score = 0.0
-        self._average_focus = 0.5
-        self._consistency_score = 0.5
-        
-        self._event_bus = get_event_bus()
+        self._flow_score: float = FlowAlgorithmParams.DEFAULT_FLOW_SCORE
+        self._average_focus: float = FlowAlgorithmParams.DEFAULT_AVG_FOCUS
+        self._consistency_score: float = FlowAlgorithmParams.DEFAULT_CONSISTENCY_SCORE
     
     @property
     def current_work_duration(self) -> int:
@@ -109,14 +113,13 @@ class FlowService(IFlowService):
     def is_initialized(self) -> bool:
         return self._is_initialized
     
-    def _get_history_file_path(self) -> str:
-        return os.path.join(self._data_dir, FilePaths.HISTORY_FILE_NAME)
+    @property
+    def repository(self) -> IFlowRepository:
+        return self._repository
     
-    def _get_settings_file_path(self) -> str:
-        return os.path.join(self._data_dir, FilePaths.SETTINGS_FILE_NAME)
-    
-    def _ensure_data_dir(self) -> None:
-        os.makedirs(self._data_dir, exist_ok=True)
+    @property
+    def event_publisher(self) -> IFlowEventPublisher:
+        return self._event_publisher
     
     @handle_errors(
         exception_types=(Exception,),
@@ -128,91 +131,37 @@ class FlowService(IFlowService):
         if self._is_initialized:
             return True
         
-        self._ensure_data_dir()
-        self._load_history()
+        self._repository.initialize()
+        self._event_publisher.initialize()
+        
+        self._load_history_from_repository()
+        
         self._is_initialized = True
         
-        logger.info("Flow service initialized")
+        logger.info("FlowService initialized successfully")
         return True
     
-    @handle_errors(
-        exception_types=(Exception,),
-        default_return=None,
-        publish_event=False,
-        log_error=True
-    )
-    def _load_history(self) -> None:
-        history_file = self._get_history_file_path()
-        settings_file = self._get_settings_file_path()
+    def _load_history_from_repository(self) -> None:
+        settings = self._repository.load_settings(
+            default_work=self._current_work_duration,
+            default_break=self._current_break_duration
+        )
         
-        if PANDAS_AVAILABLE and os.path.exists(history_file):
-            try:
-                df = pd.read_csv(history_file)
-                if not df.empty:
-                    for _, row in df.iterrows():
-                        entry = SessionHistoryEntry(
-                            timestamp=str(row.get('timestamp', '')),
-                            session_type=str(row.get('type', 'work')),
-                            duration=int(row.get('duration', 0)),
-                            avg_focus=float(row.get('avg_focus', 0.5)),
-                            distraction_count=int(row.get('distraction_count', 0))
-                        )
-                        self._session_history.append(entry)
-            except Exception as e:
-                logger.warning(f"Error loading session history: {e}")
+        self._current_work_duration = settings.work_duration
+        self._current_break_duration = settings.break_duration
         
-        if os.path.exists(settings_file):
-            try:
-                with open(settings_file, 'r', encoding='utf-8') as f:
-                    settings = json.load(f)
-                    self._current_work_duration = settings.get(
-                        'work_duration', 
-                        self._current_work_duration
-                    )
-                    self._current_break_duration = settings.get(
-                        'break_duration', 
-                        self._current_break_duration
-                    )
-            except Exception as e:
-                logger.warning(f"Error loading flow settings: {e}")
-    
-    @handle_errors(
-        exception_types=(Exception,),
-        default_return=None,
-        publish_event=False,
-        log_error=True
-    )
-    def _save_settings(self) -> None:
-        settings_file = self._get_settings_file_path()
-        try:
-            with open(settings_file, 'w', encoding='utf-8') as f:
-                json.dump({
-                    'work_duration': self._current_work_duration,
-                    'break_duration': self._current_break_duration
-                }, f, indent=2)
-        except Exception as e:
-            logger.error(f"Error saving flow settings: {e}")
-    
-    @handle_errors(
-        exception_types=(Exception,),
-        default_return=None,
-        publish_event=False,
-        log_error=True
-    )
-    def _save_session(self, session: SessionHistoryEntry) -> None:
-        if not PANDAS_AVAILABLE:
-            return
+        session_data_list = self._repository.load_session_history()
+        for session_data in session_data_list:
+            entry = SessionHistoryEntry(
+                timestamp=session_data.timestamp,
+                session_type=session_data.session_type,
+                duration=session_data.duration,
+                avg_focus=session_data.avg_focus,
+                distraction_count=session_data.distraction_count
+            )
+            self._session_history.append(entry)
         
-        history_file = self._get_history_file_path()
-        try:
-            df = pd.DataFrame([asdict(session)])
-            
-            if not os.path.exists(history_file):
-                df.to_csv(history_file, index=False, mode='w')
-            else:
-                df.to_csv(history_file, index=False, mode='a', header=False)
-        except Exception as e:
-            logger.error(f"Error saving session: {e}")
+        logger.info(f"Loaded {len(self._session_history)} sessions from repository")
     
     def add_focus_sample(self, focus_score: float, timestamp: Optional[str] = None) -> None:
         if timestamp is None:
@@ -226,15 +175,13 @@ class FlowService(IFlowService):
         self._focus_history.append(entry)
         
         if len(self._focus_history) > TimingIntervals.FOCUS_HISTORY_MAX_LENGTH:
-            self._focus_history = self._focus_history[-500:]
+            truncate_count = FlowAlgorithmParams.FOCUS_HISTORY_TRUNCATE_COUNT
+            self._focus_history = self._focus_history[-truncate_count:]
         
-        self._event_bus.publish(Event(
-            event_type=EventType.FOCUS_SAMPLE_RECORDED,
-            data={
-                "timestamp": timestamp,
-                "focus_score": focus_score
-            }
-        ))
+        self._event_publisher.publish_focus_sample_recorded(
+            timestamp=timestamp,
+            focus_score=focus_score
+        )
     
     def record_session(
         self, 
@@ -243,16 +190,32 @@ class FlowService(IFlowService):
         avg_focus: float,
         distraction_count: int = 0
     ) -> None:
+        session_type_str = (
+            session_type.value 
+            if isinstance(session_type, SessionType) 
+            else str(session_type)
+        )
+        
+        timestamp = datetime.now().isoformat()
+        
         entry = SessionHistoryEntry(
-            timestamp=datetime.now().isoformat(),
-            session_type=session_type.value if isinstance(session_type, SessionType) else str(session_type),
+            timestamp=timestamp,
+            session_type=session_type_str,
             duration=duration,
             avg_focus=avg_focus,
             distraction_count=distraction_count
         )
         
         self._session_history.append(entry)
-        self._save_session(entry)
+        
+        session_data = SessionData(
+            timestamp=entry.timestamp,
+            session_type=entry.session_type,
+            duration=entry.duration,
+            avg_focus=entry.avg_focus,
+            distraction_count=entry.distraction_count
+        )
+        self._repository.save_session(session_data)
         
         logger.info(
             f"Session recorded: type={entry.session_type}, "
@@ -260,16 +223,19 @@ class FlowService(IFlowService):
             f"distractions={distraction_count}"
         )
         
-        self._event_bus.publish(Event(
-            event_type=EventType.SESSION_COMPLETED,
-            data=asdict(entry)
-        ))
+        self._event_publisher.publish_session_completed(
+            timestamp=timestamp,
+            session_type=session_type_str,
+            duration=duration,
+            avg_focus=avg_focus,
+            distraction_count=distraction_count
+        )
     
     def _calculate_metrics(self) -> None:
         if len(self._session_history) == 0:
-            self._average_focus = 0.5
-            self._consistency_score = 0.5
-            self._flow_score = 0.5
+            self._average_focus = FlowAlgorithmParams.DEFAULT_AVG_FOCUS
+            self._consistency_score = FlowAlgorithmParams.DEFAULT_CONSISTENCY_SCORE
+            self._flow_score = FlowAlgorithmParams.DEFAULT_FLOW_SCORE
             return
         
         work_sessions = [
@@ -282,7 +248,7 @@ class FlowService(IFlowService):
                 s.avg_focus for s in work_sessions
             ) / len(work_sessions)
             
-            if len(work_sessions) >= 3:
+            if len(work_sessions) >= FlowAlgorithmParams.MIN_SESSIONS_FOR_CONSISTENCY:
                 recent = work_sessions[-FlowAlgorithmParams.HISTORY_SESSIONS_FOR_CONSISTENCY:]
                 focus_values = [s.avg_focus for s in recent]
                 
@@ -293,27 +259,28 @@ class FlowService(IFlowService):
                     ) / len(focus_values)
                     self._consistency_score = max(0.0, 1.0 - variance * 2.0)
                 else:
-                    self._consistency_score = 0.5
+                    self._consistency_score = FlowAlgorithmParams.DEFAULT_CONSISTENCY_SCORE
             else:
-                self._consistency_score = 0.5
+                self._consistency_score = FlowAlgorithmParams.DEFAULT_CONSISTENCY_SCORE
             
             self._flow_score = (
-                self._average_focus * 0.6 + 
-                self._consistency_score * 0.4
+                self._average_focus * FlowAlgorithmParams.FLOW_SCORE_AVG_WEIGHT + 
+                self._consistency_score * FlowAlgorithmParams.FLOW_SCORE_CONSISTENCY_WEIGHT
             )
         else:
-            self._average_focus = 0.5
-            self._consistency_score = 0.5
-            self._flow_score = 0.5
+            self._average_focus = FlowAlgorithmParams.DEFAULT_AVG_FOCUS
+            self._consistency_score = FlowAlgorithmParams.DEFAULT_CONSISTENCY_SCORE
+            self._flow_score = FlowAlgorithmParams.DEFAULT_FLOW_SCORE
         
-        self._event_bus.publish(Event(
-            event_type=EventType.FLOW_ALGORITHM_UPDATED,
-            data={
-                "average_focus": self._average_focus,
-                "consistency_score": self._consistency_score,
-                "flow_score": self._flow_score
-            }
-        ))
+        metrics = FlowMetrics(
+            average_focus=self._average_focus,
+            consistency_score=self._consistency_score,
+            flow_score=self._flow_score,
+            recommended_work_duration=self._current_work_duration,
+            recommended_break_duration=self._current_break_duration
+        )
+        
+        self._event_publisher.publish_flow_algorithm_updated(metrics)
     
     def adjust_durations(self) -> Tuple[int, int]:
         self._calculate_metrics()
@@ -348,11 +315,14 @@ class FlowService(IFlowService):
         else:
             adjustment_factor = -0.5
         
-        if recent_distractions > len(recent_sessions) * 2:
+        distraction_threshold = len(recent_sessions) * FlowAlgorithmParams.DISTRACTION_THRESHOLD_MULTIPLIER
+        if recent_distractions > distraction_threshold:
             adjustment_factor -= 0.5
         
         base_work = DurationConstraints.DEFAULT_WORK_MINUTES * 60
-        work_delta = int(adjustment_factor * FlowAlgorithmParams.ADJUSTMENT_INCREMENT_MINUTES * 60)
+        work_delta = int(
+            adjustment_factor * FlowAlgorithmParams.ADJUSTMENT_INCREMENT_MINUTES * 60
+        )
         
         new_work_duration = base_work + work_delta
         new_work_duration = max(
@@ -372,19 +342,21 @@ class FlowService(IFlowService):
             min(self._max_break, new_break_duration)
         )
         
-        if abs(new_work_duration - self._current_work_duration) >= 60:
+        threshold = FlowAlgorithmParams.DURATION_ADJUSTMENT_THRESHOLD_SECONDS
+        if abs(new_work_duration - self._current_work_duration) >= threshold:
             self._current_work_duration = new_work_duration
             self._current_break_duration = new_break_duration
-            self._save_settings()
             
-            self._event_bus.publish(Event(
-                event_type=EventType.DURATIONS_ADJUSTED,
-                data={
-                    "work_duration": self._current_work_duration,
-                    "break_duration": self._current_break_duration,
-                    "reason": "Focus-based adjustment"
-                }
-            ))
+            self._repository.save_settings(
+                work_duration=self._current_work_duration,
+                break_duration=self._current_break_duration
+            )
+            
+            self._event_publisher.publish_durations_adjusted(
+                work_duration=self._current_work_duration,
+                break_duration=self._current_break_duration,
+                reason="Focus-based adjustment"
+            )
             
             logger.info(
                 f"Durations adjusted: work={self._current_work_duration/60:.0f}min, "
@@ -408,15 +380,15 @@ class FlowService(IFlowService):
         
         recommendations = []
         
-        if self._average_focus < 0.5:
+        if self._average_focus < RecommendationThresholds.AVG_FOCUS_LOW:
             recommendations.append("建议缩短工作时间段，增加休息频率")
         
-        if self._consistency_score < 0.4:
+        if self._consistency_score < RecommendationThresholds.CONSISTENCY_LOW:
             recommendations.append("专注度波动较大，建议在更安静的环境中工作")
         
-        if self._flow_score > 0.8:
+        if self._flow_score > RecommendationThresholds.FLOW_SCORE_HIGH:
             recommendations.append("当前状态很好！可以考虑延长工作时间")
-        elif self._flow_score < 0.3:
+        elif self._flow_score < RecommendationThresholds.FLOW_SCORE_LOW:
             recommendations.append("建议先休息一段时间，调整状态后再工作")
         
         return recommendations
@@ -438,7 +410,8 @@ class FlowService(IFlowService):
                 session_date = datetime.fromisoformat(s.timestamp).date()
                 if session_date == today:
                     today_sessions.append(s)
-            except Exception:
+            except (ValueError, TypeError) as e:
+                logger.warning(f"Invalid timestamp in session: {e}")
                 continue
         
         self._calculate_metrics()
@@ -459,11 +432,32 @@ class FlowService(IFlowService):
         return self._current_work_duration, self._current_break_duration
     
     def shutdown(self) -> None:
-        self._save_settings()
-        logger.info("Flow service shutdown complete")
+        self._repository.save_settings(
+            work_duration=self._current_work_duration,
+            break_duration=self._current_break_duration
+        )
+        
+        self._repository.shutdown()
+        self._event_publisher.shutdown()
+        
+        logger.info("FlowService shutdown complete")
 
 
-def create_flow_service(data_dir: Optional[str] = None) -> FlowService:
-    service = FlowService(data_dir)
+def create_flow_service(
+    data_dir: Optional[str] = None,
+    repository: Optional[IFlowRepository] = None,
+    event_publisher: Optional[IFlowEventPublisher] = None
+) -> FlowService:
+    if repository is None:
+        repository = create_flow_repository(data_dir)
+    
+    if event_publisher is None:
+        event_publisher = create_flow_event_publisher()
+    
+    service = FlowService(
+        repository=repository,
+        event_publisher=event_publisher,
+        data_dir=data_dir
+    )
     service.initialize()
     return service

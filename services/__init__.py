@@ -13,6 +13,13 @@ from .monitor_coordinator import (
 from .shield_service import (
     ShieldService, IShieldService, ShieldStatus, create_shield_service
 )
+from .flow_repository import (
+    FlowRepository, IFlowRepository, create_flow_repository,
+    SessionData, FlowSettings
+)
+from .flow_event_publisher import (
+    FlowEventPublisher, IFlowEventPublisher, create_flow_event_publisher
+)
 from .flow_service import (
     FlowService, IFlowService, create_flow_service,
     FocusHistoryEntry, SessionHistoryEntry
@@ -24,6 +31,9 @@ __all__ = [
     'AudioService', 'create_audio_service', 'PYAUDIO_AVAILABLE',
     'MonitorCoordinator', 'create_monitor_coordinator',
     'ShieldService', 'IShieldService', 'ShieldStatus', 'create_shield_service',
+    'FlowRepository', 'IFlowRepository', 'create_flow_repository',
+    'SessionData', 'FlowSettings',
+    'FlowEventPublisher', 'IFlowEventPublisher', 'create_flow_event_publisher',
     'FlowService', 'IFlowService', 'create_flow_service',
     'FocusHistoryEntry', 'SessionHistoryEntry'
 ]
